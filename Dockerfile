@@ -6,6 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    fontconfig \
     fonts-noto-core \
     fonts-thai-tlwg \
     ca-certificates \
@@ -15,6 +16,11 @@ WORKDIR /app
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+
+COPY tahoma.ttf /app/tahoma.ttf
+RUN mkdir -p /usr/local/share/fonts/custom \
+    && cp /app/tahoma.ttf /usr/local/share/fonts/custom/ \
+    && fc-cache -f -v
 
 COPY main.py .
 
