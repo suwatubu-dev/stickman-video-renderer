@@ -23,8 +23,9 @@ class SceneItem(BaseModel):
     scene: int
     scene_pad: Optional[str] = None
     narration: str = ""
+    image_prompt: Optional[str] = ""
     image_file_id: Optional[str] = None
-    image_url: str
+    image_url: Optional[str] = None
     audio_file_id: Optional[str] = None
     audio_url: str
 
@@ -106,12 +107,9 @@ async def download_file(client: httpx.AsyncClient, url: str, dest: Path) -> None
     resp.raise_for_status()
     content = resp.content
 
-    # รองรับกรณี Google Drive คืนหน้า warning/confirm สำหรับบางไฟล์
     if _is_html_response(content):
         html_text = content.decode("utf-8", errors="ignore")
-        confirm_match = re.search(
-            r'href="(/uc\?export=download[^"]+)"', html_text
-        )
+        confirm_match = re.search(r'href="(/uc\?export=download[^"]+)"', html_text)
         if confirm_match:
             confirm_url = "https://drive.google.com" + confirm_match.group(1).replace(
                 "&amp;", "&"
@@ -126,6 +124,167 @@ async def download_file(client: httpx.AsyncClient, url: str, dest: Path) -> None
         )
 
     dest.write_bytes(content)
+
+
+def detect_setting(text: str) -> str:
+    t = text.lower()
+    if any(k in t for k in ("library", "book", "ห้องสมุด", "หนังสือ")):
+        return "library"
+    if any(k in t for k in ("counter", "cash", "ticket", "เคาน์เตอร์", "ตะกร้า", "ตั๋ว")):
+        return "counter"
+    if any(k in t for k in ("room", "door", "archive", "ห้อง", "ประตู")):
+        return "room"
+    return "hallway"
+
+
+def draw_background(img: Image.Image, setting: str, width: int, height: int) -> None:
+    draw = ImageDraw.Draw(img)
+    floor_y = int(height * 0.72)
+
+    # พื้นหลังหลักโทนมืดลึกลับแบบมินิมอล
+    draw.rectangle([0, 0, width, floor_y], fill=(24, 28, 38))
+    # พื้นด้านล่าง
+    draw.rectangle([0, floor_y, width, height], fill=(44, 39, 36))
+    draw.line([(0, floor_y), (width, floor_y)], fill=(15, 15, 18), width=6)
+
+    if setting == "library":
+        # ชั้นหนังสือด้านหลัง
+        for shelf_x in [70, 395, 720]:
+            draw.rectangle(
+                [shelf_x, int(height * 0.22), shelf_x + 270, floor_y],
+                fill=(56, 44, 36),
+                outline=(16, 16, 18),
+                width=5,
+            )
+            for row_y in range(int(height * 0.28), floor_y - 40, 120):
+                draw.line(
+                    [(shelf_x + 12, row_y), (shelf_x + 258, row_y)],
+                    fill=(34, 26, 22),
+                    width=6,
+                )
+    elif setting == "counter":
+        # เคาน์เตอร์ไม้ด้านหน้าฉาก
+        draw.rectangle(
+            [140, int(height * 0.54), width - 140, floor_y],
+            fill=(76, 58, 44),
+            outline=(16, 16, 18),
+            width=6,
+        )
+        draw.rectangle(
+            [120, int(height * 0.52), width - 120, int(height * 0.555)],
+            fill=(98, 76, 58),
+            outline=(16, 16, 18),
+            width=5,
+        )
+    elif setting == "room":
+        # บานประตูและกรอบผนัง
+        draw.rectangle(
+            [int(width * 0.58), int(height * 0.30), int(width * 0.86), floor_y],
+            fill=(42, 48, 62),
+            outline=(16, 16, 18),
+            width=6,
+        )
+    else:
+        # ทางเดินมีเส้นนำสายตาและโคมไฟเพดาน
+        draw.line(
+            [(0, int(height * 0.18)), (width, int(height * 0.18))],
+            fill=(55, 62, 78),
+            width=5,
+        )
+        draw.line(
+            [(int(width * 0.5), 0), (int(width * 0.5), int(height * 0.18))],
+            fill=(70, 75, 88),
+            width=4,
+        )
+        draw.ellipse(
+            [int(width * 0.5) - 24, int(height * 0.18) - 10, int(width * 0.5) + 24, int(height * 0.18) + 14],
+            fill=(250, 204, 21),
+            outline=(16, 16, 18),
+            width=3,
+        )
+
+
+def draw_mark_stickman(
+    img: Image.Image, scene_idx: int, width: int, height: int
+) -> None:
+    draw = ImageDraw.Draw(img)
+
+    # ปรับตำแหน่งของมาร์คเล็กน้อยตามเลขฉากให้ภาพดูมีชีวิตชีวา
+    positions = [
+        int(width * 0.36),
+        int(width * 0.44),
+        int(width * 0.32),
+        int(width * 0.48),
+    ]
+    cx = positions[(scene_idx - 1) % len(positions)]
+    cy = int(height * 0.72)
+
+    # ลำแสงไฟฉายสีเหลืองอ่อนส่องไปทางขวา
+    beam_poly = [(cx + 95, cy - 155), (width, cy - 360), (width, cy + 45)]
+    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay)
+    odraw.polygon(beam_poly, fill=(255, 230, 90, 58))
+    img.alpha_composite(overlay)
+
+    # ขาสติ๊กแมน (สีเทา ขอบดำหนา)
+    draw.line([(cx, cy - 110), (cx - 45, cy)], fill=(18, 18, 20), width=22)
+    draw.line([(cx, cy - 110), (cx - 45, cy)], fill=(150, 156, 168), width=12)
+
+    draw.line([(cx, cy - 110), (cx + 45, cy)], fill=(18, 18, 20), width=22)
+    draw.line([(cx, cy - 110), (cx + 45, cy)], fill=(150, 156, 168), width=12)
+
+    # ลำตัว
+    draw.line([(cx, cy - 230), (cx, cy - 110)], fill=(18, 18, 20), width=24)
+    draw.line([(cx, cy - 230), (cx, cy - 110)], fill=(150, 156, 168), width=14)
+
+    # แขนถือไฟฉายสีเหลือง
+    draw.line([(cx, cy - 205), (cx + 85, cy - 155)], fill=(18, 18, 20), width=18)
+    draw.line([(cx, cy - 205), (cx + 85, cy - 155)], fill=(150, 156, 168), width=10)
+    draw.rectangle(
+        [cx + 75, cy - 168, cx + 118, cy - 142],
+        fill=(250, 204, 21),
+        outline=(18, 18, 20),
+        width=4,
+    )
+
+    # หัวกลม + ตาจุด
+    head_r = 46
+    hy = cy - 280
+    draw.ellipse(
+        [cx - head_r, hy - head_r, cx + head_r, hy + head_r],
+        fill=(222, 226, 232),
+        outline=(18, 18, 20),
+        width=6,
+    )
+    draw.ellipse([cx + 8, hy - 8, cx + 18, hy + 2], fill=(18, 18, 20))
+    draw.ellipse([cx + 26, hy - 8, cx + 36, hy + 2], fill=(18, 18, 20))
+
+    # หมวกบีนนี่สีแดง
+    draw.pieslice(
+        [cx - head_r - 4, hy - head_r - 28, cx + head_r + 4, hy + 4],
+        start=180,
+        end=360,
+        fill=(220, 38, 38),
+        outline=(18, 18, 20),
+        width=5,
+    )
+    draw.rectangle(
+        [cx - head_r - 4, hy - 22, cx + head_r + 4, hy - 6],
+        fill=(239, 68, 68),
+        outline=(18, 18, 20),
+        width=4,
+    )
+
+
+def render_stickman_scene_image(
+    scene: SceneItem, scene_idx: int, width: int, height: int, out_png: Path
+) -> None:
+    img = Image.new("RGBA", (width, height), (24, 28, 38, 255))
+    context_text = f"{scene.narration or ''} {scene.image_prompt or ''}"
+    setting = detect_setting(context_text)
+    draw_background(img, setting, width, height)
+    draw_mark_stickman(img, scene_idx, width, height)
+    img.convert("RGB").save(out_png, "PNG")
 
 
 def build_subtitle_overlay(
@@ -217,6 +376,36 @@ def build_subtitle_overlay(
     overlay.save(out_png, "PNG")
 
 
+def build_motion_expression(idx: int, duration: float, fps: int, width: int, height: int) -> str:
+    total_frames = max(1, int(duration * fps))
+    mode = idx % 3
+
+    if mode == 1:
+        # ซูมเข้าช้าๆ กึ่งกลางภาพ
+        z_expr = "min(zoom+0.0008,1.08)"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    elif mode == 2:
+        # ซูมคงที่เล็กน้อยและแพนจากซ้ายไปขวา
+        z_expr = "1.06"
+        x_expr = f"(iw-iw/zoom)*min(on/{total_frames},1)"
+        y_expr = "ih/2-(ih/zoom/2)"
+    else:
+        # ซูมออกเล็กน้อยจาก 1.07 มาที่ 1.00
+        z_expr = f"max(1.07-0.07*(on/{total_frames}),1.0)"
+        x_expr = "iw/2-(iw/zoom/2)"
+        y_expr = "ih/2-(ih/zoom/2)"
+
+    return (
+        f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},setsar=1,"
+        f"zoompan=z='{z_expr}':d={total_frames}:"
+        f"x='{x_expr}':y='{y_expr}':s={width}x{height}:fps={fps}[bg];"
+        f"[1:v]scale={width}:{height}[sub];"
+        f"[bg][sub]overlay=0:0:shortest=1[vout]"
+    )
+
+
 def render_single_scene(
     idx: int,
     scene: SceneItem,
@@ -232,15 +421,7 @@ def render_single_scene(
     scene_mp4 = work_dir / f"scene_{idx:02d}.mp4"
 
     build_subtitle_overlay(scene.narration, width, height, sub_png)
-
-    filter_complex = (
-        f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},setsar=1,"
-        f"zoompan=z='min(zoom+0.0008,1.08)':d={max(1, int(duration * fps))}:"
-        f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={width}x{height}:fps={fps}[bg];"
-        f"[1:v]scale={width}:{height}[sub];"
-        f"[bg][sub]overlay=0:0:shortest=1[vout]"
-    )
+    filter_complex = build_motion_expression(idx, duration, fps, width, height)
 
     run_cmd([
         "ffmpeg",
@@ -281,7 +462,7 @@ def render_single_scene(
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "font": THAI_FONT_PATH}
+    return {"status": "ok", "font": THAI_FONT_PATH, "renderer_mode": "procedural_stickman"}
 
 
 @app.post("/render")
@@ -303,12 +484,17 @@ async def render_episode(
             timeout=60.0, follow_redirects=True
         ) as client:
             for idx, sc in enumerate(req.scenes, start=1):
-                img_file = work_dir / f"img_{idx:02d}.jpg"
+                img_file = work_dir / f"img_{idx:02d}.png"
                 aud_file = work_dir / f"aud_{idx:02d}.mp3"
 
-                await asyncio.gather(
-                    download_file(client, sc.image_url, img_file),
-                    download_file(client, sc.audio_url, aud_file),
+                # ดาวน์โหลดเสียง TTS และวาดภาพสติ๊กแมนของฉากนั้น
+                await download_file(client, sc.audio_url, aud_file)
+                render_stickman_scene_image(
+                    scene=sc,
+                    scene_idx=idx,
+                    width=req.width,
+                    height=req.height,
+                    out_png=img_file,
                 )
 
                 clip_path = render_single_scene(
@@ -340,7 +526,13 @@ async def render_episode(
             "-i",
             str(concat_txt),
             "-c:v",
-            "copy",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
             "-c:a",
             "aac",
             "-b:a",
