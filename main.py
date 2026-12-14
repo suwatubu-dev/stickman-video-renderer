@@ -4,7 +4,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import textwrap
 from pathlib import Path
 from typing import List, Optional
 
@@ -40,6 +39,10 @@ class RenderRequest(BaseModel):
 
 def find_thai_font() -> str:
     candidates = [
+        "/app/tahoma.ttf",
+        "/app/tahomabd.ttf",
+        "/app/fonts/tahomabd.ttf",
+        "/app/fonts/tahoma.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansThai-Bold.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
@@ -50,7 +53,11 @@ def find_thai_font() -> str:
         if os.path.exists(path):
             return path
 
-    # ค้นหาฟอนต์ภาษาไทยในระบบเพิ่มเติม
+    for root, _, files in os.walk("/app"):
+        for f in files:
+            if f.lower().endswith((".ttf", ".otf", ".ttc")) and "tahoma" in f.lower():
+                return os.path.join(root, f)
+
     for root, _, files in os.walk("/usr/share/fonts"):
         for f in files:
             if f.lower().endswith((".ttf", ".otf", ".ttc")) and (
@@ -89,14 +96,34 @@ def get_audio_duration(audio_path: Path) -> float:
         return 4.0
 
 
+def _is_html_response(content: bytes) -> bool:
+    head = content[:256].lstrip().lower()
+    return head.startswith((b"<!doctype html", b"<html", b"<head", b"<body"))
+
+
 async def download_file(client: httpx.AsyncClient, url: str, dest: Path) -> None:
     resp = await client.get(url)
     resp.raise_for_status()
     content = resp.content
 
-    # ป้องกันกรณี Google Drive คืนหน้า HTML แทนไฟล์จริง
-    if content[:15].lower().startswith((b"<!doctype html", b"<html")):
-        raise RuntimeError(f"ดาวน์โหลดไฟล์ไม่ได้ (ได้รับหน้า HTML แทนไฟล์): {url}")
+    # รองรับกรณี Google Drive คืนหน้า warning/confirm สำหรับบางไฟล์
+    if _is_html_response(content):
+        html_text = content.decode("utf-8", errors="ignore")
+        confirm_match = re.search(
+            r'href="(/uc\?export=download[^"]+)"', html_text
+        )
+        if confirm_match:
+            confirm_url = "https://drive.google.com" + confirm_match.group(1).replace(
+                "&amp;", "&"
+            )
+            resp2 = await client.get(confirm_url)
+            resp2.raise_for_status()
+            content = resp2.content
+
+    if _is_html_response(content):
+        raise RuntimeError(
+            f"ดาวน์โหลดไฟล์ไม่ได้ (กรุณาตรวจสิทธิ์ไฟล์ใน Google Drive เป็น Anyone with the link): {url}"
+        )
 
     dest.write_bytes(content)
 
@@ -114,12 +141,10 @@ def build_subtitle_overlay(
     font = ImageFont.truetype(THAI_FONT_PATH, font_size)
     draw = ImageDraw.Draw(overlay)
 
-    # ห่อบรรทัดให้พอดีความกว้างกรอบซับไตเติล
     wrapped_lines: List[str] = []
     max_text_width = int(width * 0.80)
 
     current_line = ""
-    # แบ่งคำโดยเว้นวรรคก่อน แล้วหั่นตัวอักษรหากคำยาวต่อเนื่อง
     tokens = re.findall(r"\S+\s*|\s+", clean_text)
     for token in tokens:
         candidate = current_line + token
@@ -134,7 +159,6 @@ def build_subtitle_overlay(
     if current_line.strip():
         wrapped_lines.append(current_line.strip())
 
-    # กรณีบางบรรทัดยังกว้างเกินไป ให้หั่นทีละตัวอักษร
     final_lines: List[str] = []
     for line in wrapped_lines:
         bbox = draw.textbbox((0, 0), line, font=font)
@@ -153,7 +177,7 @@ def build_subtitle_overlay(
             if chunk:
                 final_lines.append(chunk)
 
-    line_height = int(font_size * 1.35)
+    line_height = int(font_size * 1.38)
     pad_x = 28
     pad_y = 18
     box_h = len(final_lines) * line_height + pad_y * 2
@@ -169,14 +193,12 @@ def build_subtitle_overlay(
     box_y1 = box_y2 - box_h
     box_x2 = box_x1 + box_w
 
-    # วาดกล่องพื้นหลังกึ่งโปร่งใส + ขอบมน
     draw.rounded_rectangle(
         [box_x1, box_y1, box_x2, box_y2],
         radius=20,
         fill=(0, 0, 0, 175),
     )
 
-    # วาดข้อความกึ่งกลางกล่อง
     y_cursor = box_y1 + pad_y
     for line in final_lines:
         b = draw.textbbox((0, 0), line, font=font)
@@ -211,7 +233,6 @@ def render_single_scene(
 
     build_subtitle_overlay(scene.narration, width, height, sub_png)
 
-    # ปรับภาพต้นฉบับเป็น 9:16 (1080x1920) แบบ cover/fill ไม่บิดเบี้ยว + ซูมช้าๆ + ซ้อนซับไตเติล + รวมเสียง
     filter_complex = (
         f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
         f"crop={width}:{height},setsar=1,"
