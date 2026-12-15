@@ -78,7 +78,7 @@ def run_cmd(cmd: List[str]) -> str:
     return proc.stdout.strip()
 
 
-def get_audio_duration(audio_path: Path) -> float:
+def get_media_duration(media_path: Path, fallback: float = 4.0) -> float:
     out = run_cmd([
         "ffprobe",
         "-v",
@@ -87,13 +87,13 @@ def get_audio_duration(audio_path: Path) -> float:
         "format=duration",
         "-of",
         "default=noprint_wrappers=1:nokey=1",
-        str(audio_path),
+        str(media_path),
     ])
     try:
         dur = float(out)
-        return max(1.0, dur)
+        return max(0.5, dur)
     except ValueError:
-        return 4.0
+        return fallback
 
 
 def _is_html_response(content: bytes) -> bool:
@@ -223,8 +223,12 @@ def render_single_scene(
     width: int,
     height: int,
     fps: int,
+    is_last_scene: bool = False,
 ) -> Path:
-    duration = get_audio_duration(audio_path)
+    audio_dur = get_media_duration(audio_path, fallback=4.0)
+    tail_pad = 0.85 if is_last_scene else 0.15
+    duration = round(audio_dur + tail_pad, 3)
+
     sub_png = work_dir / f"sub_{idx:02d}.png"
     scene_mp4 = work_dir / f"scene_{idx:02d}.mp4"
 
@@ -300,6 +304,7 @@ async def render_episode(
         async with httpx.AsyncClient(
             timeout=60.0, follow_redirects=True
         ) as client:
+            total_scenes = len(req.scenes)
             for idx, sc in enumerate(req.scenes, start=1):
                 img_file = work_dir / f"img_{idx:02d}.jpg"
                 aud_file = work_dir / f"aud_{idx:02d}.mp3"
@@ -318,6 +323,7 @@ async def render_episode(
                     width=req.width,
                     height=req.height,
                     fps=req.fps,
+                    is_last_scene=(idx == total_scenes),
                 )
                 scene_videos.append(clip_path)
 
@@ -325,9 +331,7 @@ async def render_episode(
         concat_lines = [f"file '{p.as_posix()}'" for p in scene_videos]
         concat_txt.write_text("\n".join(concat_lines), encoding="utf-8")
 
-        safe_ep_id = re.sub(r"[^A-Za-z0-9_-]", "_", req.episode_id)
-        final_mp4 = work_dir / f"{safe_ep_id}_9x16.mp4"
-
+        merged_mp4 = work_dir / "merged_raw.mp4"
         run_cmd([
             "ffmpeg",
             "-y",
@@ -345,6 +349,29 @@ async def render_episode(
             "23",
             "-pix_fmt",
             "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            str(merged_mp4),
+        ])
+
+        total_dur = get_media_duration(merged_mp4, fallback=1.0)
+        fade_dur = min(0.45, max(0.1, total_dur * 0.05))
+        fade_start = max(0.0, total_dur - fade_dur)
+
+        safe_ep_id = re.sub(r"[^A-Za-z0-9_-]", "_", req.episode_id)
+        final_mp4 = work_dir / f"{safe_ep_id}_9x16.mp4"
+
+        run_cmd([
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(merged_mp4),
+            "-c:v",
+            "copy",
+            "-af",
+            f"afade=t=out:st={fade_start:.3f}:d={fade_dur:.3f}",
             "-c:a",
             "aac",
             "-b:a",
