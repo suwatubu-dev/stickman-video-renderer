@@ -37,6 +37,12 @@ class RenderRequest(BaseModel):
     scenes: List[SceneItem]
 
 
+class ConcatRequest(BaseModel):
+    episode_id: str = Field(default="episode")
+    output_name: Optional[str] = None
+    video_urls: List[str] = Field(min_length=2)
+
+
 def find_thai_font() -> str:
     candidates = [
         "/app/tahoma.ttf",
@@ -383,6 +389,116 @@ async def render_episode(
             path=str(final_mp4),
             media_type="video/mp4",
             filename=f"{safe_ep_id}_9x16.mp4",
+            background=BackgroundTask(shutil.rmtree, work_dir, ignore_errors=True),
+        )
+
+    except Exception as e:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/concat")
+async def concat_parts(
+    req: ConcatRequest,
+    x_api_key: Optional[str] = Header(default=None),
+):
+    if RENDER_API_KEY and x_api_key != RENDER_API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API Key")
+
+    if len(req.video_urls) < 2:
+        raise HTTPException(status_code=400, detail="video_urls must have at least 2 items")
+
+    Path("/app/tmp").mkdir(parents=True, exist_ok=True)
+    work_dir = Path(tempfile.mkdtemp(prefix="ep_concat_", dir="/app/tmp"))
+    part_files: List[Path] = []
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=120.0, follow_redirects=True
+        ) as client:
+            for idx, url in enumerate(req.video_urls, start=1):
+                part_mp4 = work_dir / f"part_{idx:02d}.mp4"
+                await download_file(client, url, part_mp4)
+                part_files.append(part_mp4)
+
+        concat_txt = work_dir / "concat_parts.txt"
+        concat_lines = [f"file '{p.as_posix()}'" for p in part_files]
+        concat_txt.write_text("\n".join(concat_lines), encoding="utf-8")
+
+        merged_mp4 = work_dir / "merged_parts.mp4"
+        try:
+            run_cmd([
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_txt),
+                "-c",
+                "copy",
+                str(merged_mp4),
+            ])
+        except RuntimeError:
+            run_cmd([
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_txt),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                str(merged_mp4),
+            ])
+
+        total_dur = get_media_duration(merged_mp4, fallback=1.0)
+        fade_dur = min(0.45, max(0.1, total_dur * 0.05))
+        fade_start = max(0.0, total_dur - fade_dur)
+
+        safe_ep_id = re.sub(r"[^A-Za-z0-9_-]", "_", req.episode_id)
+        out_filename = (
+            re.sub(r"[^A-Za-z0-9._-]", "_", req.output_name)
+            if req.output_name
+            else f"{safe_ep_id}_FULL_9x16.mp4"
+        )
+        if not out_filename.lower().endswith(".mp4"):
+            out_filename += ".mp4"
+
+        final_mp4 = work_dir / out_filename
+        run_cmd([
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(merged_mp4),
+            "-c:v",
+            "copy",
+            "-af",
+            f"afade=t=out:st={fade_start:.3f}:d={fade_dur:.3f}",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            str(final_mp4),
+        ])
+
+        return FileResponse(
+            path=str(final_mp4),
+            media_type="video/mp4",
+            filename=out_filename,
             background=BackgroundTask(shutil.rmtree, work_dir, ignore_errors=True),
         )
 
